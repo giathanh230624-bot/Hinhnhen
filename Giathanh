@@ -1,0 +1,190 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.t.hinhnen">
+            <uses-permission android:name="android.permission.SET_WALLPAPER"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <application android:label="Đổi Hình Nền" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".MainActivity$Job" android:permission="android.permission.BIND_JOB_SERVICE"/>
+            </application>
+          </manifest>
+          EOF
+          cat > MainActivity.java <<'EOF'
+          package com.t.hinhnen;
+
+          import android.app.*;
+          import android.app.job.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.nio.file.Files;
+          import java.util.Arrays;
+
+          public class MainActivity extends Activity {
+            GridView grid;
+            Button auto;
+            File[] files;
+            interface Task { void run() throws Exception; }
+
+            static File[] list(Context c) {
+              File d = new File(c.getFilesDir(), "walls");
+              d.mkdirs();
+              File[] f = d.listFiles();
+              Arrays.sort(f);
+              return f;
+            }
+
+            static Bitmap load(File f, int max) throws IOException {
+              return ImageDecoder.decodeBitmap(ImageDecoder.createSource(f), (d, info, s) -> {
+                d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                int m = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
+                d.setTargetSampleSize(Math.max(1, m / max));
+              });
+            }
+
+            static void apply(Context c, File f) throws IOException {
+              android.util.DisplayMetrics s = c.getResources().getDisplayMetrics();
+              Bitmap b = load(f, Math.max(s.widthPixels, s.heightPixels));
+              int w = Math.min(b.getWidth(), b.getHeight() * s.widthPixels / s.heightPixels);
+              int h = Math.min(b.getHeight(), b.getWidth() * s.heightPixels / s.widthPixels);
+              int x = (b.getWidth() - w) / 2, y = (b.getHeight() - h) / 2;
+              WallpaperManager.getInstance(c).setBitmap(b, new Rect(x, y, x + w, y + h), true,
+                  WallpaperManager.FLAG_SYSTEM | WallpaperManager.FLAG_LOCK);
+            }
+
+            static void next(Context c) throws IOException {
+              File[] f = list(c);
+              if (f.length == 0) throw new IOException("Chưa có ảnh");
+              SharedPreferences p = c.getSharedPreferences("p", 0);
+              int i = (p.getInt("i", -1) + 1) % f.length;
+              p.edit().putInt("i", i).apply();
+              apply(c, f[i]);
+            }
+
+            public static class Job extends JobService {
+              public boolean onStartJob(JobParameters p) {
+                new Thread(() -> {
+                  try { next(this); } catch (Exception e) { android.util.Log.e("wall", "job", e); }
+                  jobFinished(p, false);
+                }).start();
+                return true;
+              }
+              public boolean onStopJob(JobParameters p) { return false; }
+            }
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              button(root, "+ Thêm ảnh", v -> startActivityForResult(
+                  new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                      .setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 1));
+              button(root, "Đổi hình ngay", v -> bg(() -> next(this)));
+              auto = button(root, "", v -> toggle());
+              label();
+              grid = new GridView(this);
+              grid.setNumColumns(3);
+              grid.setOnItemClickListener((p, v, i, id) -> bg(() -> apply(this, files[i])));
+              grid.setOnItemLongClickListener((p, v, i, id) -> {
+                new AlertDialog.Builder(this).setMessage("Xóa ảnh này?")
+                    .setPositiveButton("Xóa", (d, w) -> { files[i].delete(); refresh(); })
+                    .setNegativeButton("Không", null).show();
+                return true;
+              });
+              root.addView(grid);
+              setContentView(root);
+              refresh();
+            }
+
+            Button button(LinearLayout root, String text, View.OnClickListener l) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setOnClickListener(l);
+              root.addView(b);
+              return b;
+            }
+
+            void bg(Task t) {
+              new Thread(() -> {
+                String msg = "Đã đổi hình nền";
+                try { t.run(); } catch (Exception e) { msg = "Lỗi: " + e.getMessage(); }
+                String m = msg;
+                runOnUiThread(() -> Toast.makeText(this, m, Toast.LENGTH_SHORT).show());
+              }).start();
+            }
+
+            void toggle() {
+              JobScheduler js = getSystemService(JobScheduler.class);
+              if (js.getPendingJob(1) != null) js.cancel(1);
+              else js.schedule(new JobInfo.Builder(1, new ComponentName(this, Job.class))
+                  .setPeriodic(3_600_000L).setPersisted(true).build());
+              label();
+            }
+
+            void label() {
+              boolean on = getSystemService(JobScheduler.class).getPendingJob(1) != null;
+              auto.setText(on ? "Tự đổi mỗi 1 giờ: BẬT" : "Tự đổi mỗi 1 giờ: TẮT");
+            }
+
+            void refresh() {
+              files = list(this);
+              grid.setAdapter(new BaseAdapter() {
+                public int getCount() { return files.length; }
+                public Object getItem(int i) { return files[i]; }
+                public long getItemId(int i) { return i; }
+                public View getView(int i, View v, ViewGroup g) {
+                  ImageView im = new ImageView(MainActivity.this);
+                  im.setLayoutParams(new AbsListView.LayoutParams(-1, 500));
+                  im.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  try { im.setImageBitmap(load(files[i], 400)); } catch (IOException e) {}
+                  return im;
+                }
+              });
+            }
+
+            protected void onActivityResult(int q, int r, Intent data) {
+              if (r != RESULT_OK || data == null) return;
+              ClipData c = data.getClipData();
+              int n = c != null ? c.getItemCount() : 1;
+              for (int i = 0; i < n; i++) {
+                Uri u = c != null ? c.getItemAt(i).getUri() : data.getData();
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                  Files.copy(in, new File(getFilesDir(), "walls/" + System.currentTimeMillis() + "_" + i).toPath());
+                } catch (IOException e) {
+                  Toast.makeText(this, "Không đọc được ảnh", Toast.LENGTH_SHORT).show();
+                }
+              }
+              refresh();
+            }
+          }
+          EOF
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
+          javac -encoding utf-8 --release 8 -classpath $JAR -d obj MainActivity.java
+          $BT/d8 --lib $JAR --min-api 28 --output . $(find obj -name '*.class')
+          $BT/aapt2 link -I $JAR --manifest AndroidManifest.xml --min-sdk-version 28 --target-sdk-version 34 --version-code 1 --version-name 1.0 -o base.apk
+          zip base.apk classes.dex
+          $BT/zipalign -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass 123456 -keypass 123456 -alias k -keyalg RSA -validity 10000 -dname CN=t
+          $BT/apksigner sign --ks k.jks --ks-pass pass:123456 --out HinhNen.apk aligned.apk
+          gh release create v$GITHUB_RUN_NUMBER HinhNen.apk -R $GITHUB_REPOSITORY -n APK
